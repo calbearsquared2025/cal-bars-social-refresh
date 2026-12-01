@@ -231,6 +231,14 @@ function sortGames(games) {
   return [...games].sort((a, b) => Number(a.season || 0) - Number(b.season || 0) || Number(a.schedule_order || 0) - Number(b.schedule_order || 0) || String(a.game_id).localeCompare(String(b.game_id)));
 }
 
+// Keep the renderer compatible with the pre-directory public runtime during rollout.
+function directoryMode(snapshot, runtime) {
+  if (!runtime.indexHtml?.includes('id="directory-splash-copy"')) return false;
+  return snapshot.siteMode === 'directory' ||
+    (snapshot.siteMode !== 'football' && snapshot.games.length > 0 &&
+      !snapshot.games.some(game => game.game_status === 'upcoming'));
+}
+
 export function buildSocialManifest(snapshot, models, runtime, now = new Date()) {
   const defaultGame = runtime.core.selectDefaultGame(snapshot.games, instanceCalendarDate(runtime.config.schedule.homeTimeZone, now));
   const defaultGameSlug = runtime.core.gameRouteParam(defaultGame);
@@ -239,6 +247,11 @@ export function buildSocialManifest(snapshot, models, runtime, now = new Date())
     version: 1,
     renderer_version: RENDERER_VERSION,
     default_game_slug: defaultGameSlug,
+    ...(directoryMode(snapshot, runtime) ? { directory: {
+      title: runtime.config.terminology.designatedVenuePlural,
+      locations_mapped: snapshot.venues.filter(venue => venue.venue_type === 'cal_bar').length,
+      image: `${runtime.config.brand.assets.socialCardsDirectory}/directory.png`
+    } } : {}),
     games: models.map((model) => ({
       game_id: model.gameId, slug: model.slug, title: model.title,
       locations_mapped: model.locationCount, watch_parties: model.watchPartyCount,
@@ -307,7 +320,9 @@ export function buildSharePage(model, runtime) {
 
 function socialMetadataBlock(entry, runtime) {
   const title = `${runtime.config.identity.productName} · ${entry.title}`;
-  const description = `${entry.locations_mapped} locations mapped · ${entry.watch_parties} Watch ${entry.watch_parties === 1 ? 'Party' : 'Parties'}. ${runtime.config.copy.findCrowd}.`;
+  const description = entry.watch_parties === undefined
+    ? `${entry.locations_mapped} ${runtime.config.terminology.designatedVenuePlural} mapped. ${runtime.config.copy.findCrowd} year-round.`
+    : `${entry.locations_mapped} locations mapped · ${entry.watch_parties} Watch ${entry.watch_parties === 1 ? 'Party' : 'Parties'}. ${runtime.config.copy.findCrowd}.`;
   const imageUrl = `${runtime.siteOrigin}/${entry.image}`;
   return `${SOCIAL_START_MARKER}\n  <meta property="og:title" content="${escapeHtml(title)}">\n  <meta property="og:description" content="${escapeHtml(description)}">\n  <meta property="og:image" content="${escapeHtml(imageUrl)}">\n  <meta property="og:image:width" content="1200">\n  <meta property="og:image:height" content="630">\n  <meta property="og:url" content="${runtime.siteOrigin}/">\n  <meta property="og:type" content="website">\n  <meta name="twitter:card" content="summary_large_image">\n  <meta name="twitter:title" content="${escapeHtml(title)}">\n  <meta name="twitter:description" content="${escapeHtml(description)}">\n  <meta name="twitter:image" content="${escapeHtml(imageUrl)}">\n  ${SOCIAL_END_MARKER}`;
 }
@@ -327,6 +342,7 @@ export function updateLoadingCoverData(html, manifest, runtime, snapshot) {
   const payload = JSON.stringify({
     timeZone: runtime.config.schedule.homeTimeZone,
     fallbackImage: runtime.config.brand.assets.loadingFallback,
+    ...(manifest?.directory ? { siteMode: 'directory' } : {}),
     games
   }).replaceAll('<', '\\u003c');
   const block = COVER_START + '\n  <script type="application/json" id="cgb-loading-cover-data">' +
@@ -338,7 +354,7 @@ export function updateLoadingCoverData(html, manifest, runtime, snapshot) {
 
 export function updateRootSocialPreview(html, manifest, runtime, snapshot) {
   const slug = String(manifest?.default_game_slug || '').trim();
-  const entry = (manifest.games || []).find((item) => item?.slug === slug);
+  const entry = manifest.directory || (manifest.games || []).find((item) => item?.slug === slug);
   if (!entry) throw new Error(`Generated social-card manifest has no entry for default game: ${slug || '(missing)'}`);
   const block = socialMetadataBlock(entry, runtime);
   const generatedPattern = new RegExp(`${SOCIAL_START_MARKER}[\\s\\S]*?${SOCIAL_END_MARKER}`);
@@ -383,7 +399,7 @@ async function canReuseCard(previousManifest, model, outputPath) {
 
 
 const FALLBACK_TOP_LEVEL_KEYS = Object.freeze([
-  'schemaVersion', 'venues', 'games', 'watchParties', 'fanCounts',
+  'schemaVersion', 'siteMode', 'venues', 'games', 'watchParties', 'fanCounts',
   'venueHistoryCounts', 'venueSeasonCounts', 'fanExperiences', 'generatedAt'
 ]);
 const FALLBACK_ROW_KEYS = Object.freeze({
@@ -424,6 +440,7 @@ export function publicFallbackSnapshot(snapshot) {
   const sanitized = {};
   for (const key of FALLBACK_TOP_LEVEL_KEYS) {
     if (!(key in snapshot)) {
+      if (key === 'siteMode') continue;
       if (key === 'venueSeasonCounts' || key === 'fanExperiences') sanitized[key] = [];
       else throw new Error(`Refusing fallback refresh because the public snapshot is missing ${key}.`);
     } else {
@@ -431,6 +448,9 @@ export function publicFallbackSnapshot(snapshot) {
     }
   }
 
+  if ('siteMode' in sanitized && !['directory', 'football'].includes(sanitized.siteMode)) {
+    throw new Error('Refusing fallback refresh because siteMode is invalid.');
+  }
   for (const [key, allowedKeys] of Object.entries(FALLBACK_ROW_KEYS)) {
     const rows = sanitized[key];
     if (!Array.isArray(rows)) throw new Error(`Refusing fallback refresh because ${key} is not an array.`);
@@ -501,6 +521,15 @@ export async function generateSocialGraphics(siteRoot, options = {}) {
     }
     await removeObsoleteOutputs(previousManifest, models, runtime, shareRoot);
     const manifest = buildSocialManifest(snapshot, models, runtime);
+    const directoryPath = join(cardRoot, 'directory.png');
+    if (manifest.directory) {
+      browser ||= findBrowser();
+      temporaryDirectory ||= await mkdtemp(join(tmpdir(), 'cgb-social-cards-'));
+      const artwork = pathToFileURL(join(runtime.root, runtime.config.brand.assets.loadingFallback)).href;
+      await renderPng(`<!doctype html><style>html,body{margin:0;width:1200px;height:630px;overflow:hidden;background:${runtime.colors.navy}}img{width:100%;height:100%;object-fit:contain}p{position:absolute;top:451px;left:0;width:100%;margin:0;text-align:center;font:600 34px Arial,sans-serif;color:${runtime.colors.gold}}</style><img src="${escapeHtml(artwork)}" alt=""><p>${escapeHtml(runtime.config.copy.findCrowd)}.</p>`, directoryPath, browser, temporaryDirectory);
+    } else {
+      await rm(directoryPath, { force: true });
+    }
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     const updatedIndex = updateRootSocialPreview(runtime.indexHtml, manifest, runtime, snapshot);
     if (updatedIndex !== runtime.indexHtml) await writeFile(join(runtime.root, 'index.html'), updatedIndex, 'utf8');
